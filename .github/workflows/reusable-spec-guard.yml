@@ -19,14 +19,14 @@ on:
         default: "22"
         type: string
       guard-ref:
-        description: "Git ref (tag, branch, or SHA) of Platenic/openspec-guard when guard-package is empty"
-        required: false
-        default: "v1"
-        type: string
-      guard-package:
-        description: "Optional pip package specifier (e.g. 'openspec-guard==1.0.0') to install from PyPI instead of GitHub"
+        description: "Optional git ref (tag, branch, or SHA) of Platenic/openspec-guard to install from GitHub instead of PyPI"
         required: false
         default: ""
+        type: string
+      guard-package:
+        description: "Pip package specifier installed from PyPI by default when guard-ref is empty"
+        required: false
+        default: "openspec-guard>=1,<2"
         type: string
       setup-command:
         description: "Optional shell command run before checks (e.g. toolchain or dependency install)"
@@ -72,10 +72,10 @@ jobs:
           GUARD_PACKAGE: ${{ inputs.guard-package }}
           GUARD_REF: ${{ inputs.guard-ref }}
         run: |
-          if [ -n "$GUARD_PACKAGE" ]; then
-            python -m pip install --disable-pip-version-check "$GUARD_PACKAGE"
-          else
+          if [ -n "$GUARD_REF" ]; then
             python -m pip install --disable-pip-version-check "git+https://github.com/Platenic/openspec-guard.git@${GUARD_REF}"
+          else
+            python -m pip install --disable-pip-version-check "$GUARD_PACKAGE"
           fi
           openspec-guard --help >/dev/null
 

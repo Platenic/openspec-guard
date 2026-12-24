@@ -17,33 +17,28 @@ Technology-agnostic Python CLI and reusable GitHub Actions workflows for **OpenS
 
 ## Installation
 
-### From GitHub (works immediately)
+### From PyPI (recommended)
 
 ```bash
-# Isolated venv + symlinks in ~/.local/bin (recommended, avoids PEP 668 conflicts)
+pipx install openspec-guard
+# or
+uv tool install openspec-guard
+# or isolated venv + symlinks in ~/.local/bin (avoids PEP 668 conflicts)
 VENV="${XDG_DATA_HOME:-$HOME/.local/share}/openspec-guard/venv"
 python3 -m venv "$VENV"
-"$VENV/bin/pip" install --upgrade "git+https://github.com/Platenic/openspec-guard.git@v1"
+"$VENV/bin/pip" install --upgrade "openspec-guard>=1,<2"
 mkdir -p "$HOME/.local/bin"
 for bin in openspec-guard openspec-spec openspec-semantic-audit openspec-configure-ruleset; do
   ln -sf "$VENV/bin/$bin" "$HOME/.local/bin/$bin"
 done
 ```
 
-Or with `pipx` / `uv`:
+### From GitHub (alternative)
 
 ```bash
 pipx install "git+https://github.com/Platenic/openspec-guard.git@v1"
 # or
 uv tool install "git+https://github.com/Platenic/openspec-guard.git@v1"
-```
-
-### From PyPI (once enabled)
-
-```bash
-pipx install openspec-guard
-# or
-pip install "openspec-guard==1.0.0"
 ```
 
 ### From GitHub Release Wheel
@@ -71,8 +66,10 @@ jobs:
     uses: Platenic/openspec-guard/.github/workflows/reusable-spec-guard.yml@v1
     with:
       runs-on: ubuntu-latest
-      # Optional: install from PyPI instead of GitHub tag:
-      # guard-package: "openspec-guard==1.0.0"
+      # Optional: pin an exact PyPI version (defaults to "openspec-guard>=1,<2"):
+      # guard-package: "openspec-guard==1.0.1"
+      # Optional: install from a GitHub ref instead of PyPI:
+      # guard-ref: "v1"
       # Optional: install project toolchain/deps before running checks:
       # setup-command: "npm ci"
       # Optional: additional repo-specific lint/check command:
