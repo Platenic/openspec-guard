@@ -1,0 +1,116 @@
+name: Reusable Spec Guard
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: false
+        default: "ubuntu-latest"
+        type: string
+      python-version:
+        description: "Python version used to run openspec-guard"
+        required: false
+        default: "3.12"
+        type: string
+      node-version:
+        description: "Node.js version used to run @fission-ai/openspec"
+        required: false
+        default: "22"
+        type: string
+      guard-ref:
+        description: "Git ref (tag, branch, or SHA) of Platenic/openspec-guard when guard-package is empty"
+        required: false
+        default: "v1"
+        type: string
+      guard-package:
+        description: "Optional pip package specifier (e.g. 'openspec-guard==1.0.0') to install from PyPI instead of GitHub"
+        required: false
+        default: ""
+        type: string
+      setup-command:
+        description: "Optional shell command run before checks (e.g. toolchain or dependency install)"
+        required: false
+        default: ""
+        type: string
+      extra-check-command:
+        description: "Optional shell command run after spec verification (e.g. linters or preflight checks)"
+        required: false
+        default: ""
+        type: string
+      run-tests:
+        description: "Run configured test_command via openspec-guard run-tests"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: OpenSpec & Spec-as-Source Guard
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Set up Node.js (for OpenSpec CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install openspec-guard
+        env:
+          GUARD_PACKAGE: ${{ inputs.guard-package }}
+          GUARD_REF: ${{ inputs.guard-ref }}
+        run: |
+          if [ -n "$GUARD_PACKAGE" ]; then
+            python -m pip install --disable-pip-version-check "$GUARD_PACKAGE"
+          else
+            python -m pip install --disable-pip-version-check "git+https://github.com/Platenic/openspec-guard.git@${GUARD_REF}"
+          fi
+          openspec-guard --help >/dev/null
+
+      - name: Run optional setup command
+        if: inputs.setup-command != ''
+        shell: bash
+        run: ${{ inputs.setup-command }}
+
+      - name: Validate OpenSpec schema and specs with official CLI
+        run: |
+          npx --yes @fission-ai/openspec@latest schema validate spec-as-source
+          HAS_ITEMS="$(find openspec/specs openspec/changes -type f -name '*.md' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$HAS_ITEMS" ]; then
+            npx --yes @fission-ai/openspec@latest validate --all --strict
+          else
+            echo "No canonical specs or active changes yet — skipping openspec validate --all."
+          fi
+
+      - name: Enforce Spec-as-Source lockfile, headers, traceability, and provenance
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "$ZERO_SHA" ]; then
+            openspec-guard verify --strict --ci --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA"
+          else
+            openspec-guard verify --strict --ci --head-ref "$HEAD_SHA"
+          fi
+
+      - name: Run optional extra checks
+        if: inputs.extra-check-command != ''
+        shell: bash
+        run: ${{ inputs.extra-check-command }}
+
+      - name: Run configured project test suite
+        if: inputs.run-tests
+        run: openspec-guard run-tests

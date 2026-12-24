@@ -1,0 +1,49 @@
+#!/usr/bin/env sh
+set -eu
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CHECKED_ANY=0
+
+run_guard() {
+  if command -v openspec-guard >/dev/null 2>&1; then
+    openspec-guard --root "$REPO_ROOT" "$@"
+  else
+    python3 -m openspec_guard.guard --root "$REPO_ROOT" "$@"
+  fi
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+  if [ "$local_sha" = "$ZERO_SHA" ]; then
+    continue
+  fi
+  CHECKED_ANY=1
+  base_ref=""
+  if [ "$remote_sha" != "$ZERO_SHA" ]; then
+    base_ref="$remote_sha"
+  else
+    if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+      base_ref="$(git merge-base "$local_sha" origin/main || true)"
+    elif git rev-parse --verify --quiet origin/master >/dev/null 2>&1; then
+      base_ref="$(git merge-base "$local_sha" origin/master || true)"
+    fi
+  fi
+
+  if [ -n "$base_ref" ]; then
+    run_guard verify --strict --base-ref "$base_ref" --head-ref "$local_sha"
+  else
+    run_guard verify --strict --head-ref "$local_sha"
+  fi
+done
+
+if [ "$CHECKED_ANY" -eq 0 ]; then
+  exit 0
+fi
+
+if command -v openspec >/dev/null 2>&1; then
+  HAS_ITEMS="$(find "$REPO_ROOT/openspec/specs" "$REPO_ROOT/openspec/changes"     -type f -name '*.md' 2>/dev/null | head -n 1 || true)"
+  if [ -n "$HAS_ITEMS" ]; then
+    openspec validate --all --strict
+  fi
+fi

@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+set -eu
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if command -v openspec-guard >/dev/null 2>&1; then
+  exec openspec-guard --root "$REPO_ROOT" verify --staged
+fi
+exec python3 -m openspec_guard.guard --root "$REPO_ROOT" verify --staged

@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+set -eu
+if command -v openspec-spec >/dev/null 2>&1; then
+  exec openspec-spec "$@"
+fi
+exec python3 -m openspec_guard.cli "$@"

@@ -1,0 +1,187 @@
+name: Reusable Spec Semantic Drift Audit
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: false
+        default: "ubuntu-latest"
+        type: string
+      python-version:
+        description: "Python version used to run openspec-semantic-audit"
+        required: false
+        default: "3.12"
+        type: string
+      guard-ref:
+        description: "Git ref (tag, branch, or SHA) of Platenic/openspec-guard when guard-package is empty"
+        required: false
+        default: "v1"
+        type: string
+      guard-package:
+        description: "Optional pip package specifier (e.g. 'openspec-guard==1.0.0') to install from PyPI instead of GitHub"
+        required: false
+        default: ""
+        type: string
+      anthropic-model:
+        description: "Optional Anthropic model override"
+        required: false
+        default: ""
+        type: string
+      openai-model:
+        description: "Optional OpenAI model override"
+        required: false
+        default: ""
+        type: string
+      gemini-model:
+        description: "Optional Gemini model override"
+        required: false
+        default: ""
+        type: string
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  semantic-audit:
+    name: Optional LLM Semantic Drift Audit
+    runs-on: ${{ inputs.runs-on }}
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      ANTHROPIC_MODEL: ${{ inputs.anthropic-model }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ inputs.openai-model }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ inputs.gemini-model }}
+      BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+      HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Check API key availability
+        id: check-key
+        run: |
+          if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENAI_API_KEY:-}" ] || [ -n "${GEMINI_API_KEY:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "## Spec-as-Source Semantic Drift Audit: **SKIPPED**" >> "$GITHUB_STEP_SUMMARY"
+            echo "Configure \`ANTHROPIC_API_KEY\`, \`OPENAI_API_KEY\`, or \`GEMINI_API_KEY\` in repository secrets to enable automated LLM drift auditing." >> "$GITHUB_STEP_SUMMARY"
+            echo "No LLM API key secret configured — skipping semantic drift audit."
+          fi
+
+      - name: Install openspec-guard
+        if: steps.check-key.outputs.enabled == 'true'
+        env:
+          GUARD_PACKAGE: ${{ inputs.guard-package }}
+          GUARD_REF: ${{ inputs.guard-ref }}
+        run: |
+          if [ -n "$GUARD_PACKAGE" ]; then
+            python -m pip install --disable-pip-version-check "$GUARD_PACKAGE"
+          else
+            python -m pip install --disable-pip-version-check "git+https://github.com/Platenic/openspec-guard.git@${GUARD_REF}"
+          fi
+
+      - name: Run semantic drift audit
+        id: audit
+        if: steps.check-key.outputs.enabled == 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          openspec-semantic-audit \
+            --base-ref "$BASE_SHA" \
+            --head-ref "$HEAD_SHA" \
+            --output-markdown .semantic-audit-report.md \
+            2>&1 | tee .semantic-audit-output.log
+
+      - name: Post or update PR comment
+        if: |
+          steps.check-key.outputs.enabled == 'true' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- spec-semantic-audit -->";
+            const reportPath = ".semantic-audit-report.md";
+            if (!fs.existsSync(reportPath)) {
+              return;
+            }
+            const body = `${marker}\n${fs.readFileSync(reportPath, "utf8")}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Fail if semantic drift was detected
+        if: steps.check-key.outputs.enabled == 'true' && steps.audit.outcome == 'failure'
+        run: |
+          if [ -s .semantic-audit-report.md ]; then
+            cat .semantic-audit-report.md >&2
+            python - <<'PY'
+          import re
+          from pathlib import Path
+
+          def esc(s: str) -> str:
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          report = Path(".semantic-audit-report.md").read_text(encoding="utf-8", errors="replace")
+          section = "Semantic Drift Audit"
+          emitted = False
+          for raw in report.splitlines():
+              line = raw.strip()
+              if line.startswith("### "):
+                  section = line[4:].strip()
+              elif line.startswith("- **Summary**:"):
+                  summary = re.sub(r"^- \*\*Summary\*\*:\s*", "", line)
+                  print(f"::error title=Semantic Drift Summary::{esc(summary)}")
+                  emitted = True
+              elif line.startswith("- ") and not line.startswith("- **"):
+                  print(f"::error title={esc(section)}::{esc(line[2:].strip())}")
+                  emitted = True
+          if not emitted:
+              print("::error title=Semantic Drift Audit::Semantic drift audit failed. See report output above.")
+          PY
+          elif [ -s .semantic-audit-output.log ]; then
+            cat .semantic-audit-output.log >&2
+            echo "::error title=Semantic Drift Audit::Audit command failed before generating a report. See output above."
+          else
+            echo "::error title=Semantic Drift Audit::Semantic drift audit failed with no report or output log."
+          fi
+          exit 1

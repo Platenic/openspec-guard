@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openspec-guard"
+version = "1.0.0"
+description = "Technology-agnostic OpenSpec Spec-as-Source enforcement CLI and workflow tools"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+authors = [
+    { name = "Platenic" },
+]
+keywords = ["openspec", "spec-as-source", "specification", "drift", "guard", "cli"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/Platenic/openspec-guard"
+Repository = "https://github.com/Platenic/openspec-guard"
+Issues = "https://github.com/Platenic/openspec-guard/issues"
+
+[project.scripts]
+openspec-guard = "openspec_guard.guard:main"
+openspec-spec = "openspec_guard.cli:main"
+openspec-semantic-audit = "openspec_guard.semantic_audit:main"
+openspec-configure-ruleset = "openspec_guard.ruleset:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
