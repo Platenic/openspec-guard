@@ -144,6 +144,69 @@ class TestRulesetComplianceAndPayload(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(len(reasons), 1)
 
+    def test_create_new_ruleset_with_bypass_actors(self) -> None:
+        required = [{"actor_id": 12345, "actor_type": "User", "bypass_mode": "always"}]
+        payload, changed = ruleset_mod.build_ruleset_payload(
+            None,
+            ruleset_name="Protect main",
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            bypass_actors=required,
+        )
+        self.assertTrue(changed)
+        self.assertEqual(payload["bypass_actors"], required)
+        ok, reasons = ruleset_mod.is_ruleset_compliant(
+            payload,
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            required_bypass_actors=required,
+        )
+        self.assertTrue(ok, reasons)
+
+    def test_update_existing_adds_missing_bypass_actor_and_preserves_existing(self) -> None:
+        existing = self._sample_existing(strict=True, include_check=True)
+        new_actor = {"actor_id": 999001, "actor_type": "User", "bypass_mode": "always"}
+        payload, changed = ruleset_mod.build_ruleset_payload(
+            existing,
+            ruleset_name="Protect main",
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            bypass_actors=[new_actor],
+        )
+        self.assertTrue(changed)
+        self.assertEqual(len(payload["bypass_actors"]), 2)
+        self.assertIn(existing["bypass_actors"][0], payload["bypass_actors"])
+        self.assertIn(new_actor, payload["bypass_actors"])
+
+    def test_update_existing_bypass_actor_is_idempotent(self) -> None:
+        existing = self._sample_existing(strict=True, include_check=True)
+        existing_actor = [{"actor_id": 667527, "actor_type": "User", "bypass_mode": "always"}]
+        payload, changed = ruleset_mod.build_ruleset_payload(
+            existing,
+            ruleset_name="Protect main",
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            bypass_actors=existing_actor,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(payload["bypass_actors"], existing_actor)
+
+    def test_is_ruleset_compliant_checks_required_bypass_actors(self) -> None:
+        existing = self._sample_existing(strict=True, include_check=True)
+        present = [{"actor_id": 667527, "actor_type": "User", "bypass_mode": "always"}]
+        missing = [{"actor_id": 999001, "actor_type": "User", "bypass_mode": "always"}]
+
+        ok, reasons = ruleset_mod.is_ruleset_compliant(
+            existing,
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            required_bypass_actors=present,
+        )
+        self.assertTrue(ok, reasons)
+
+        ok, reasons = ruleset_mod.is_ruleset_compliant(
+            existing,
+            check_context="Spec Guard / OpenSpec & Spec-as-Source Guard",
+            required_bypass_actors=missing,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("999001" in r for r in reasons))
+
 
 if __name__ == "__main__":
     unittest.main()
