@@ -57,10 +57,64 @@ def _extract_writable_subset(ruleset: dict[str, Any]) -> dict[str, Any]:
     return subset
 
 
+def _resolve_bypass_users(
+    users: list[str],
+    *,
+    env: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Resolve GitHub usernames into writable 'User' bypass_actors entries."""
+    seen: set[str] = set()
+    actors: list[dict[str, Any]] = []
+    for raw_user in users:
+        login = raw_user.strip()
+        if not login or login.lower() in seen:
+            continue
+        seen.add(login.lower())
+        user_info = _gh_api(f"users/{login}", env=env)
+        if not isinstance(user_info, dict) or not isinstance(user_info.get("id"), int):
+            raise RuntimeError(f"Could not resolve numeric GitHub user ID for {login!r}.")
+        actors.append(
+            {
+                "actor_id": int(user_info["id"]),
+                "actor_type": "User",
+                "bypass_mode": "always",
+            }
+        )
+    return actors
+
+
+def _merge_bypass_actors(
+    existing_actors: list[dict[str, Any]],
+    required_actors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return a copy of existing_actors with required_actors merged in."""
+    merged = copy.deepcopy(existing_actors)
+    for req in required_actors:
+        req_type = req.get("actor_type")
+        req_id = req.get("actor_id")
+        req_mode = req.get("bypass_mode", "always")
+        match = next(
+            (
+                a
+                for a in merged
+                if isinstance(a, dict)
+                and a.get("actor_type") == req_type
+                and a.get("actor_id") == req_id
+            ),
+            None,
+        )
+        if match is not None:
+            match["bypass_mode"] = req_mode
+        else:
+            merged.append(copy.deepcopy(req))
+    return merged
+
+
 def is_ruleset_compliant(
     ruleset: dict[str, Any] | None,
     *,
     check_context: str,
+    required_bypass_actors: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Return `(ok, reasons)` checking whether a ruleset meets strict policy."""
     if ruleset is None:
@@ -103,6 +157,25 @@ def is_ruleset_compliant(
     if check_context not in contexts:
         reasons.append(f"Required status check {check_context!r} is missing.")
 
+    if required_bypass_actors:
+        existing_actors = ruleset.get("bypass_actors")
+        actor_list = existing_actors if isinstance(existing_actors, list) else []
+        for req in required_bypass_actors:
+            req_type = req.get("actor_type")
+            req_id = req.get("actor_id")
+            req_mode = req.get("bypass_mode", "always")
+            found = any(
+                isinstance(a, dict)
+                and a.get("actor_type") == req_type
+                and a.get("actor_id") == req_id
+                and a.get("bypass_mode") == req_mode
+                for a in actor_list
+            )
+            if not found:
+                reasons.append(
+                    f"Required bypass actor ({req_type} id={req_id} mode={req_mode!r}) is missing."
+                )
+
     return len(reasons) == 0, reasons
 
 
@@ -112,6 +185,7 @@ def build_ruleset_payload(
     ruleset_name: str,
     check_context: str,
     integration_id: int = DEFAULT_INTEGRATION_ID,
+    bypass_actors: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Build a writable GitHub ruleset payload and indicate whether anything changed."""
     if existing is None:
@@ -125,7 +199,7 @@ def build_ruleset_payload(
                     "include": ["~DEFAULT_BRANCH"],
                 }
             },
-            "bypass_actors": [],
+            "bypass_actors": _merge_bypass_actors([], bypass_actors or []),
             "rules": [
                 {"type": "deletion"},
                 {"type": "non_fast_forward"},
@@ -172,6 +246,8 @@ def build_ruleset_payload(
         }
     if "bypass_actors" not in payload or not isinstance(payload["bypass_actors"], list):
         payload["bypass_actors"] = []
+    if bypass_actors:
+        payload["bypass_actors"] = _merge_bypass_actors(payload["bypass_actors"], bypass_actors)
 
     rules = payload.get("rules")
     if not isinstance(rules, list):
@@ -338,6 +414,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-context", default=DEFAULT_CHECK_CONTEXT, help=f"Required status check context (default: {DEFAULT_CHECK_CONTEXT!r}).")
     parser.add_argument("--integration-id", type=int, default=DEFAULT_INTEGRATION_ID, help=f"GitHub App integration ID (default: {DEFAULT_INTEGRATION_ID}).")
     parser.add_argument("--github-user", help="Optional gh auth account name to retrieve token for without switching defaults.")
+    parser.add_argument(
+        "--bypass-user",
+        action="append",
+        default=[],
+        help="GitHub username to add as a 'User' bypass actor (repeatable).",
+    )
     parser.add_argument("--check", action="store_true", help="Read-only compliance check; exits 0 if compliant, 1 otherwise.")
     parser.add_argument("--dry-run", action="store_true", help="Print the API method, endpoint, and JSON payload without mutating GitHub.")
     args = parser.parse_args(argv)
@@ -345,12 +427,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         repo = args.repo or _detect_repo()
         env = _build_gh_env(args.github_user)
+        required_bypass = (
+            _resolve_bypass_users(args.bypass_user, env=env) if args.bypass_user else []
+        )
         existing = _find_matching_ruleset(repo, ruleset_name=args.ruleset_name, env=env)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    compliant, reasons = is_ruleset_compliant(existing, check_context=args.check_context)
+    compliant, reasons = is_ruleset_compliant(
+        existing,
+        check_context=args.check_context,
+        required_bypass_actors=required_bypass,
+    )
 
     if args.check:
         if compliant:
@@ -370,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         ruleset_name=args.ruleset_name,
         check_context=args.check_context,
         integration_id=args.integration_id,
+        bypass_actors=required_bypass,
     )
 
     if existing is not None and not changed:
