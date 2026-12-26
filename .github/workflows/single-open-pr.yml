@@ -1,0 +1,43 @@
+name: Single Open PR
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  single-open-pr:
+    name: Single Open PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce at most one open PR per repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const currentNumber = context.payload.pull_request.number;
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+            openPrs.sort((a, b) => a.number - b.number);
+            if (openPrs.length <= 1) {
+              core.info(`OK: #${currentNumber} is the only open pull request in ${owner}/${repo}.`);
+              return;
+            }
+            const oldest = openPrs[0];
+            const list = openPrs.map((p) => `#${p.number} (${p.head.ref}: ${p.title})`).join(", ");
+            if (currentNumber === oldest.number) {
+              core.warning(
+                `Multiple open pull requests detected (${list}). Allowing oldest PR #${oldest.number} to proceed so the queue can be cleared; newer concurrent PRs are blocked.`
+              );
+              return;
+            }
+            core.setFailed(
+              `At most one open pull request is allowed per repository. Found ${openPrs.length} open PRs: ${list}. Merge or close #${oldest.number} (${oldest.html_url}) first.`
+            );
