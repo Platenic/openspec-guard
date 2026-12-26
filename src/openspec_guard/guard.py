@@ -637,7 +637,7 @@ def list_managed_files(root: Path, policy: Policy) -> tuple[list[str], list[str]
             for path in base.rglob("*"):
                 if path.is_file():
                     rel = normalize_rel_path(path.relative_to(root).as_posix())
-                    if "__pycache__" in rel.split("/") or rel.endswith(".pyc"):
+                    if "__pycache__" in rel.split("/") or rel.endswith(".pyc") or path.name == ".DS_Store":
                         continue
                     if is_managed_code(rel, policy):
                         code_files.add(rel)
@@ -648,7 +648,7 @@ def list_managed_files(root: Path, policy: Policy) -> tuple[list[str], list[str]
             for path in base.rglob("*"):
                 if path.is_file():
                     rel = normalize_rel_path(path.relative_to(root).as_posix())
-                    if "__pycache__" in rel.split("/") or rel.endswith(".pyc"):
+                    if "__pycache__" in rel.split("/") or rel.endswith(".pyc") or path.name == ".DS_Store":
                         continue
                     if is_managed_test(rel, policy):
                         test_files.add(rel)

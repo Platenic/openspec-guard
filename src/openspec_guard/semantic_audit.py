@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -373,6 +374,28 @@ def render_markdown_report(
     return "\n".join(lines).strip() + "\n"
 
 
+TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _urlopen_with_retry(req: urllib.request.Request, *, timeout: int = 120, attempts: int = 3) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in TRANSIENT_HTTP_STATUSES or attempt == attempts - 1:
+                raise
+        except urllib.error.URLError as exc:
+            last_exc = exc
+            if attempt == attempts - 1:
+                raise
+        time.sleep(2 ** attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
 def call_anthropic(api_key: str, model: str, user_prompt: str) -> str:
     url = "https://api.anthropic.com/v1/messages"
     payload = {
@@ -392,8 +415,7 @@ def call_anthropic(api_key: str, model: str, user_prompt: str) -> str:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = json.loads(_urlopen_with_retry(req, timeout=120).decode("utf-8"))
     blocks = data.get("content", [])
     texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
     return "\n".join(texts)
@@ -419,8 +441,7 @@ def call_openai(api_key: str, model: str, user_prompt: str) -> str:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = json.loads(_urlopen_with_retry(req, timeout=120).decode("utf-8"))
     choices = data.get("choices", [])
     if not choices:
         raise ValueError("OpenAI response contained no choices.")
@@ -459,8 +480,7 @@ def call_gemini(api_key: str, model: str, user_prompt: str) -> str:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = json.loads(_urlopen_with_retry(req, timeout=120).decode("utf-8"))
     candidates = data.get("candidates", [])
     if not candidates or not isinstance(candidates[0], dict):
         raise ValueError("Gemini response contained no candidates.")

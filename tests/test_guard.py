@@ -854,6 +854,42 @@ class TestPackagedSubcommands(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("No project test command configured yet", res.stdout)
 
+    def test_discover_managed_files_ignores_ds_store(self) -> None:
+        _write_file(self.repo, "src/.DS_Store", "junk")
+        _write_file(self.repo, "tests/.DS_Store", "junk")
+        _write_file(self.repo, "src/sub/.DS_Store", "junk")
+        _write_file(self.repo, "src/app.py", "print('ok')\n")
+        _write_file(self.repo, "tests/test_app.py", "def test_ok(): pass\n")
+        policy = spec_guard.load_policy(self.repo)
+        code_files, test_files = spec_guard.list_managed_files(self.repo, policy)
+        self.assertEqual(code_files, ["src/app.py"])
+        self.assertEqual(test_files, ["tests/test_app.py"])
+
+    def test_semantic_audit_urlopen_retries_transient_http_errors(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        err_429 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", None, None)
+        req = urllib.request.Request("https://example.com")
+        with (
+            mock.patch.object(semantic_audit.urllib.request, "urlopen", side_effect=[err_429, FakeResp()]) as mocked,
+            mock.patch.object(semantic_audit.time, "sleep") as mocked_sleep,
+        ):
+            payload = semantic_audit._urlopen_with_retry(req, timeout=5, attempts=3)
+        self.assertEqual(payload, b'{"ok": true}')
+        self.assertEqual(mocked.call_count, 2)
+        mocked_sleep.assert_called_once_with(1)
+
 
 if __name__ == "__main__":
     unittest.main()
