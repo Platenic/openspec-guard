@@ -1,0 +1,58 @@
+#!/usr/bin/env sh
+set -eu
+
+# Automatically fast-forward local 'main' to 'origin/main' on branch checkout.
+if [ "${3:-0}" != "1" ]; then
+  exit 0
+fi
+if [ "${SYNCING_MAIN:-0}" = "1" ]; then
+  exit 0
+fi
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [ "$branch" != "main" ]; then
+  exit 0
+fi
+
+git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+if [ -z "$git_dir" ]; then
+  exit 0
+fi
+if [ -f "$git_dir/MERGE_HEAD" ] || [ -f "$git_dir/CHERRY_PICK_HEAD" ] || [ -f "$git_dir/REVERT_HEAD" ] || [ -d "$git_dir/rebase-merge" ] || [ -d "$git_dir/rebase-apply" ]; then
+  exit 0
+fi
+
+if ! git remote get-url origin >/dev/null 2>&1; then
+  exit 0
+fi
+
+if ! git fetch --quiet origin main 2>/dev/null; then
+  echo "[git-sync] Warning: could not fetch origin/main (offline?)." >&2
+  exit 0
+fi
+
+if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null 2>&1; then
+  exit 0
+fi
+
+local_sha="$(git rev-parse refs/heads/main)"
+remote_sha="$(git rev-parse refs/remotes/origin/main)"
+if [ "$local_sha" = "$remote_sha" ]; then
+  exit 0
+fi
+
+if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+  if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
+    echo "[git-sync] Warning: 'main' is behind origin/main, but worktree has uncommitted changes." >&2
+    exit 0
+  fi
+  if SYNCING_MAIN=1 git merge --ff-only --quiet refs/remotes/origin/main; then
+    short_sha="$(git rev-parse --short refs/remotes/origin/main)"
+    echo "[git-sync] Fast-forwarded 'main' to origin/main (${short_sha})."
+  else
+    echo "[git-sync] Warning: failed to fast-forward 'main' to origin/main." >&2
+  fi
+else
+  echo "[git-sync] WARNING: Local 'main' has diverged from or is ahead of origin/main!" >&2
+  echo "[git-sync] Reset it with: git reset --hard origin/main" >&2
+fi
