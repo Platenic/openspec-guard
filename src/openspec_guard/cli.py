@@ -272,9 +272,9 @@ Execute the approved specification strictly under the Spec-as-Source contract in
    - In CI or API-key environments (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`), `--semantic` remains optionally available for automated LLM auditing.
 
 5. **Archive, lock, verify, test, and commit**:
-   - Run:
+   - Export `SPEC_AGENT` matching your active agent/harness (for example `claude-code`, `antigravity`, `codex`, `cursor`, or `copilot`) or pass `--agent <agent-name>` directly, then run:
      ```bash
-     ./spec finish [change-id] --agent antigravity
+     ./spec finish [change-id] --agent "${SPEC_AGENT:-<agent-name>}"
      ```
      (Pass `--semantic` to additionally run the optional API-key LLM semantic drift audit before committing, `--no-commit` if the user explicitly asked not to commit, or `--reason "<explanation>"` for a pure bugfix regeneration where the canonical spec was already exact and unambiguous.)
    - Fix any strict validation, drift, header, traceability, semantic audit, or test failures and re-run until green.
@@ -804,13 +804,50 @@ def _compute_next_step(
     return "Everything is in sync. Start a new feature with: ./spec new <change-id>"
 
 
+def _ensure_claude_skills_link(
+    root: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> tuple[str | None, str | None]:
+    """Ensure .claude/skills symlinks to ../.agents/skills for Claude Code parity."""
+    link_path = root / ".claude" / "skills"
+    rel_link = ".claude/skills"
+    rel_target = os.path.join("..", ".agents", "skills")
+
+    if link_path.is_symlink():
+        try:
+            current_target = os.readlink(link_path)
+        except OSError:
+            current_target = ""
+        if current_target == rel_target:
+            return None, rel_link
+        if not force:
+            return None, rel_link
+    elif link_path.exists():
+        return None, rel_link
+
+    if dry_run:
+        print(f"[dry-run] ln -sfn {shlex.quote(rel_target)} {shlex.quote(rel_link)}")
+        return rel_link, None
+
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        link_path.unlink()
+    try:
+        link_path.symlink_to(rel_target)
+    except OSError:
+        return None, None
+    return rel_link, None
+
+
 def _scaffold_agent_skills(
     root: Path,
     *,
     force: bool = False,
     dry_run: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Scaffold Antigravity workspace skills under .agents/skills/<name>/SKILL.md."""
+    """Scaffold agent workspace skills under .agents/skills/<name>/SKILL.md and .claude/skills."""
     written: list[str] = []
     skipped: list[str] = []
     for skill_name, content in AGENT_SKILLS.items():
@@ -826,6 +863,11 @@ def _scaffold_agent_skills(
         skill_path.parent.mkdir(parents=True, exist_ok=True)
         skill_path.write_text(content.strip() + "\n", encoding="utf-8")
         written.append(rel_path)
+    link_written, link_skipped = _ensure_claude_skills_link(root, force=force, dry_run=dry_run)
+    if link_written:
+        written.append(link_written)
+    if link_skipped:
+        skipped.append(link_skipped)
     return written, skipped
 
 
@@ -847,7 +889,7 @@ def cmd_init(root: Path, args: argparse.Namespace) -> int:
         force = bool(getattr(args, "force", False))
         written, skipped = _scaffold_agent_skills(root, force=force, dry_run=args.dry_run)
         print("")
-        print("Antigravity workspace skills (.agents/skills/):")
+        print("Agent workspace skills (.agents/skills/ & .claude/skills):")
         if written:
             action = "Would write" if args.dry_run else "Wrote"
             for rel in written:
@@ -1747,17 +1789,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser(
         "init",
         parents=[common],
-        help="Configure git hooks, scaffold Antigravity skills, and inspect repo health.",
+        help="Configure git hooks, scaffold agent skills, and inspect repo health.",
     )
     p_init.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing Antigravity skill files under .agents/skills/.",
+        help="Overwrite existing agent skill files under .agents/skills/ and refresh .claude/skills.",
     )
     p_init.add_argument(
         "--no-agent-skills",
         action="store_true",
-        help="Skip scaffolding Antigravity skills under .agents/skills/.",
+        help="Skip scaffolding agent skills under .agents/skills/ and .claude/skills.",
     )
     p_init.set_defaults(func=cmd_init)
 

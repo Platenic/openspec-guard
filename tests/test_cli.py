@@ -210,7 +210,7 @@ class TestRealRepoCli(unittest.TestCase):
         self.assertIn("Spec-as-Source Status", status_res.stdout)
         self.assertIn("Next step:", status_res.stdout)
 
-    def test_committed_antigravity_skills_match_cli_templates(self) -> None:
+    def test_committed_agent_skills_match_cli_templates(self) -> None:
         expected_names = {
             "spec-bootstrap",
             "spec-draft",
@@ -227,6 +227,7 @@ class TestRealRepoCli(unittest.TestCase):
             self.assertTrue(actual.startswith("---\n"), f"Skill `{skill_name}` must start with YAML frontmatter")
             self.assertIn(f"name: {skill_name}\n", actual)
             self.assertIn("description:", actual)
+            self.assertNotIn("--agent antigravity", actual)
             self.assertIsNone(
                 stack_re.search(actual),
                 f"Skill `{skill_name}` must remain technology-agnostic",
@@ -249,16 +250,17 @@ class TestSpecCliWorkflows(unittest.TestCase):
             hooks_cfg = _run(repo, ["git", "config", "--get", "core.hooksPath"])
             self.assertEqual(hooks_cfg.stdout.strip(), ".githooks")
 
-    def test_init_scaffolds_antigravity_skills(self) -> None:
+    def test_init_scaffolds_agent_skills(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_git_repo(repo, configure_hooks=False)
 
-            # Dry-run prints actions and does not create .agents/skills/.
+            # Dry-run prints actions and does not create .agents/skills/ or .claude/skills.
             dry_res = _run(repo, ["./spec", "--dry-run", "init"])
             self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
             self.assertIn("[dry-run]", dry_res.stdout)
             self.assertFalse((repo / ".agents" / "skills").exists())
+            self.assertFalse((repo / ".claude" / "skills").exists())
 
             # --no-agent-skills configures hooks without creating skills.
             no_skills_res = _run(repo, ["./spec", "init", "--no-agent-skills"])
@@ -266,8 +268,9 @@ class TestSpecCliWorkflows(unittest.TestCase):
             hooks_cfg = _run(repo, ["git", "config", "--get", "core.hooksPath"])
             self.assertEqual(hooks_cfg.stdout.strip(), ".githooks")
             self.assertFalse((repo / ".agents" / "skills").exists())
+            self.assertFalse((repo / ".claude" / "skills").exists())
 
-            # Standard init creates all expected SKILL.md files with valid frontmatter.
+            # Standard init creates all expected SKILL.md files with valid frontmatter and .claude/skills symlink.
             init_res = _run(repo, ["./spec", "init"])
             self.assertEqual(init_res.returncode, 0, init_res.stderr)
             for skill_name, expected_content in spec_cli.AGENT_SKILLS.items():
@@ -278,6 +281,9 @@ class TestSpecCliWorkflows(unittest.TestCase):
                 self.assertIn(f"name: {skill_name}\n", content)
                 self.assertIn("description:", content)
                 self.assertEqual(content, expected_content.strip() + "\n")
+            claude_skills = repo / ".claude" / "skills"
+            self.assertTrue(claude_skills.is_symlink(), "Expected .claude/skills symlink")
+            self.assertEqual(claude_skills.resolve(), (repo / ".agents" / "skills").resolve())
 
             # Re-running init is non-destructive and preserves customized files.
             target = repo / ".agents" / "skills" / "spec-draft" / "SKILL.md"
