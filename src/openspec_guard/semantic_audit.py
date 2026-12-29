@@ -11,11 +11,14 @@ Uses only Python 3 stdlib (urllib.request) — no extra packages required.
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +28,11 @@ from pathlib import Path
 ZERO_SHA = "0" * 40
 MAX_FILE_CHARS = 24_000
 MAX_DIFF_CHARS = 40_000
+# Translation catalogs are large, and a language model adds little over deterministic localization checks.
+# `semantic_audit_exclude` in the policy file replaces this list (`[]` sends everything).
+DEFAULT_EXCLUDE = ("*.xcstrings", "*.strings", "*.stringsdict")
+CACHE_FORMAT = 1
+MAX_CACHE_ENTRIES = 500
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
 DEFAULT_OPENAI_MODEL = "gpt-4o"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
@@ -125,6 +133,7 @@ def collect_audit_bundle(
     code_dirs = tuple(str(d).rstrip("/") for d in policy.get("managed_code_dirs", ["src"]))
     test_dirs = tuple(str(d).rstrip("/") for d in policy.get("managed_test_dirs", ["tests"]))
 
+    exclude = _exclude_patterns(policy)
     base = "" if (not base_ref or base_ref == ZERO_SHA) else base_ref
     head = head_ref or "HEAD"
 
@@ -182,6 +191,8 @@ def collect_audit_bundle(
                 rel = spec_file.relative_to(root).as_posix()
                 canonical_targets[rel] = _parse_spec_targets(spec_file)
 
+    # A change to an omitted file alone does not make a capability worth auditing.
+    changed_files = [f for f in changed_files if not _is_excluded(f, exclude)]
     relevant_specs: set[str] = set()
     changed_set = set(changed_files)
     for f in changed_files:
@@ -209,7 +220,6 @@ def collect_audit_bundle(
 
     sorted_specs = sorted(relevant_specs)
     targets_by_spec: dict[str, dict[str, list[str]]] = {}
-    parts: list[str] = ["## Git Diff (Scoped to Specs, Code, and Tests)", "```diff", _truncate(diff_text.strip(), MAX_DIFF_CHARS), "```", ""]
     for spec_rel in sorted_specs:
         entry = lock_specs.get(spec_rel, {})
         lock_code = entry.get("code", {})
@@ -223,10 +233,39 @@ def collect_audit_bundle(
         if isinstance(lock_tests, dict):
             merged_tests.update(lock_tests.keys())
 
-        code_list = sorted(merged_code)
-        test_list = sorted(merged_tests)
-        targets_by_spec[spec_rel] = {"code": code_list, "tests": test_list}
+        targets_by_spec[spec_rel] = {"code": sorted(merged_code), "tests": sorted(merged_tests)}
 
+    omitted = sorted(
+        {f for t in targets_by_spec.values() for f in t["code"] + t["tests"] if _is_excluded(f, exclude)}
+    )
+    return _render_prompt(root, sorted_specs, targets_by_spec, diff_text, omitted), sorted_specs, targets_by_spec
+
+
+def _exclude_patterns(policy: dict[str, object]) -> tuple[str, ...]:
+    value = policy.get("semantic_audit_exclude", list(DEFAULT_EXCLUDE))
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("`semantic_audit_exclude` in the policy file must be a list of glob strings.")
+    return tuple(value)
+
+
+def _is_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatch(rel, pattern) for pattern in patterns)
+
+
+def _render_prompt(
+    root: Path,
+    specs: list[str],
+    targets_by_spec: dict[str, dict[str, list[str]]],
+    diff_text: str,
+    omitted: list[str],
+) -> str:
+    parts: list[str] = ["## Git Diff (Scoped to Specs, Code, and Tests)", "```diff", _truncate(diff_text.strip(), MAX_DIFF_CHARS), "```", ""]
+    if omitted:
+        parts.append("## Omitted From This Review")
+        parts.append("Checked by deterministic tooling, not by you. Do not report them, or their contents, as missing or unverified.")
+        parts.extend(f"- `{rel}`" for rel in omitted)
+        parts.append("")
+    for spec_rel in specs:
         spec_file = root / spec_rel
         if spec_file.is_file():
             parts.append(f"## Canonical Spec: `{spec_rel}`")
@@ -234,17 +273,114 @@ def collect_audit_bundle(
             parts.append(_truncate(spec_file.read_text(encoding="utf-8", errors="replace"), MAX_FILE_CHARS))
             parts.append("```")
             parts.append("")
-        for section_label, file_list in (("Generated Code", code_list), ("Generated Tests", test_list)):
+        targets = targets_by_spec[spec_rel]
+        for section_label, file_list in (("Generated Code", targets["code"]), ("Generated Tests", targets["tests"])):
             for file_rel in file_list:
                 fp = root / file_rel
-                if fp.is_file():
+                if file_rel not in omitted and fp.is_file():
                     parts.append(f"## {section_label}: `{file_rel}`")
                     parts.append("```")
                     parts.append(_truncate(fp.read_text(encoding="utf-8", errors="replace"), MAX_FILE_CHARS))
                     parts.append("```")
                     parts.append("")
+    return "\n".join(parts)
 
-    return "\n".join(parts), sorted_specs, targets_by_spec
+
+def _group_specs(specs: list[str], targets_by_spec: dict[str, dict[str, list[str]]]) -> list[list[str]]:
+    """Group specs that share a target file: auditing them apart reads shared code as unrequested."""
+    groups: list[tuple[list[str], set[str]]] = []
+    for spec in specs:
+        members, files = [spec], set(targets_by_spec[spec]["code"] + targets_by_spec[spec]["tests"])
+        for group in [g for g in groups if g[1] & files]:
+            groups.remove(group)
+            members += group[0]
+            files |= group[1]
+        groups.append((sorted(members), files))
+    return sorted(members for members, _ in groups)
+
+
+def build_audit_units(
+    root: Path,
+    base_ref: str,
+    head_ref: str,
+    *,
+    working_tree: bool = False,
+) -> list[tuple[list[str], str, str]]:
+    """One (specs, prompt, content digest) per independently auditable group of capabilities."""
+    _, specs, targets = collect_audit_bundle(root, base_ref, head_ref, working_tree=working_tree)
+    if not specs:
+        return []
+
+    policy_path = root / "openspec/spec-policy.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
+    exclude = _exclude_patterns(policy)
+    managed = [str(policy.get("spec_dir", "openspec/specs"))]
+    managed += [str(d) for d in policy.get("managed_code_dirs", ["src"])]
+    managed += [str(d) for d in policy.get("managed_test_dirs", ["tests"])]
+    managed = [d.rstrip("/") for d in managed]
+
+    base = "" if (not base_ref or base_ref == ZERO_SHA) else base_ref
+    revisions = ([base] if working_tree else [f"{base}..{head_ref or 'HEAD'}"]) if base else []
+
+    changed: list[str] = []
+    if revisions:
+        proc = _run_git(root, "diff", "--name-only", "--no-renames", "-z", *revisions, "--", *managed)
+        changed = [p for p in proc.stdout.split("\0") if p]
+    if working_tree:
+        proc = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *managed)
+        changed += [p for p in proc.stdout.split("\0") if p]
+    owned = set(specs) | {f for t in targets.values() for f in t["code"] + t["tests"]}
+    # Changed or deleted files that no audited spec owns are shown to every group.
+    unowned = sorted({f for f in changed if f not in owned and not _is_excluded(f, exclude)})
+
+    units: list[tuple[list[str], str, str]] = []
+    for group in _group_specs(specs, targets):
+        files = sorted({f for spec in group for f in targets[spec]["code"] + targets[spec]["tests"]})
+        omitted = [f for f in files if _is_excluded(f, exclude)]
+        reviewed = sorted(set(group) | {f for f in files if f not in omitted} | set(unowned))
+        if revisions:
+            diff_text = _run_git(root, "--literal-pathspecs", "diff", *revisions, "--", *reviewed).stdout
+        else:
+            diff_text = "(full snapshot — no base ref provided)"
+        prompt = _render_prompt(root, group, targets, diff_text, omitted)
+
+        # Hash whole files, not the truncated prompt, and not the diff: the verdict is about content.
+        digest = hashlib.sha256()
+        for part in (SYSTEM_PROMPT, *group, *omitted):
+            digest.update(part.encode("utf-8") + b"\0")
+        for rel in reviewed:
+            path = root / rel
+            content = path.read_bytes() if path.is_file() else None
+            marker = "missing" if content is None else hashlib.sha256(content).hexdigest()
+            digest.update(f"{rel}\0{marker}\0".encode("utf-8"))
+        units.append((group, prompt, digest.hexdigest()))
+    return units
+
+
+def _load_cache(path: Path | None) -> dict[str, object]:
+    """Passing fingerprints. Anything unreadable or unexpected means "audit again"."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("format") == CACHE_FORMAT and isinstance(data.get("passed"), dict):
+            return dict(data["passed"])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def _save_cache(path: Path | None, passed: dict[str, object]) -> None:
+    if path is None:
+        return
+    recent = dict(list(passed.items())[-MAX_CACHE_ENTRIES:])
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
+            json.dump({"format": CACHE_FORMAT, "passed": recent}, fh)
+        os.replace(fh.name, path)
+    except OSError as exc:
+        print(f"WARNING: could not save the audit cache: {exc}", file=sys.stderr)
 
 
 def _collect_context(
@@ -342,6 +478,7 @@ def render_markdown_report(
     provider: str,
     model: str,
     specs_checked: list[str],
+    reused: list[str] | None = None,
 ) -> str:
     status = str(result["status"])
     badge = "PASS" if status == "PASS" else "FAIL"
@@ -349,7 +486,8 @@ def render_markdown_report(
         f"## Spec-as-Source Semantic Drift Audit: **{badge}**",
         "",
         f"- **Provider / Model**: `{provider}` / `{model}`",
-        f"- **Specs audited**: {', '.join(f'`{s}`' for s in specs_checked)}",
+        f"- **Specs audited**: {', '.join(f'`{s}`' for s in specs_checked) or '(none)'}",
+        *([f"- **Unchanged since a passing audit**: {', '.join(f'`{s}`' for s in reused)}"] if reused else []),
         f"- **Summary**: {result.get('summary') or '(none)'}",
         "",
     ]
@@ -525,6 +663,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="Build context and print stats without calling API.")
     parser.add_argument("--require-key", action="store_true", help="Fail instead of skipping if no API key is set.")
+    parser.add_argument(
+        "--cache",
+        default=os.environ.get("OPENSPEC_AUDIT_CACHE", ""),
+        help="File of passing audit fingerprints; unchanged capabilities are not sent again (env: OPENSPEC_AUDIT_CACHE).",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -570,17 +713,44 @@ def main(argv: list[str] | None = None) -> int:
         model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
         call_fn = call_gemini
 
-    try:
-        raw_response = call_fn(api_key, model, prompt_context)
-        parsed = extract_json_payload(raw_response)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        print(f"ERROR: Semantic drift audit failed during {provider} call/parse: {exc}", file=sys.stderr)
-        return 1
+    cache_path = Path(args.cache).expanduser() if args.cache else None
+    passed = _load_cache(cache_path)
+    units = build_audit_units(root, args.base_ref, args.head_ref, working_tree=args.working_tree)
+    audited: list[str] = []
+    reused: list[str] = []
+    summaries: list[str] = []
+    findings: dict[str, list[str]] = {"missing_requirements": [], "contradictions": [], "unrequested_behavior": []}
+    status = "PASS"
 
-    markdown = render_markdown_report(parsed, provider, model, specs_checked)
+    for specs, prompt, content_digest in units:
+        key = hashlib.sha256(f"{provider}\0{model}\0{content_digest}".encode("utf-8")).hexdigest()
+        if key in passed:
+            reused += specs
+            continue
+        try:
+            parsed = extract_json_payload(call_fn(api_key, model, prompt))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            print(f"ERROR: Semantic drift audit failed during {provider} call/parse: {exc}", file=sys.stderr)
+            return 1
+        audited += specs
+        summaries.append(str(parsed["summary"]))
+        for name in findings:
+            findings[name] += parsed[name]
+        if parsed["status"] == "PASS":
+            passed[key] = {"specs": specs, "model": model}
+            _save_cache(cache_path, passed)  # Saved at once, so a later failure or cancel keeps it.
+        else:
+            status = "FAIL"
+
+    result: dict[str, object] = {
+        "status": status,
+        "summary": " ".join(summaries) or "Nothing changed since the last passing audit; no model call made.",
+        **findings,
+    }
+    markdown = render_markdown_report(result, provider, model, audited, reused)
     print(markdown)
     _write_outputs(markdown, args.output_markdown or None)
-    return 0 if parsed["status"] == "PASS" else 1
+    return 0 if status == "PASS" else 1
 
 
 if __name__ == "__main__":

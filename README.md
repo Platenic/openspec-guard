@@ -89,6 +89,7 @@ name: Spec Semantic Drift Audit
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
     paths:
       - "openspec/specs/**"
@@ -105,11 +106,18 @@ jobs:
     name: Semantic Drift Audit
     uses: Platenic/openspec-guard/.github/workflows/reusable-spec-semantic-audit.yml@v1
     with:
+      skip-drafts: true
       anthropic-model: ${{ vars.ANTHROPIC_MODEL }}
       openai-model: ${{ vars.OPENAI_MODEL }}
       gemini-model: ${{ vars.GEMINI_MODEL }}
     secrets: inherit
 ```
+
+#### Keeping the audit cheap
+
+- **Unchanged capabilities are not audited again.** Each group of capabilities that share files is fingerprinted (spec, target files, prompt, model). A passing fingerprint is cached; failures are never cached. Delete the repository's `semantic-audit-*` Actions caches to force a full audit.
+- **Drafts and superseded pushes are skipped.** Open pull requests as drafts and mark them ready when finished. `skip-drafts: true` needs `ready_for_review` in `types`, or a ready pull request is never audited.
+- **Translation catalogs are not sent** (`*.xcstrings`, `*.strings`, `*.stringsdict`), so check them with deterministic tooling. Set `semantic_audit_exclude` (a list of globs) in `openspec/spec-policy.json` to replace that list; `[]` sends everything.
 
 ## PyPI Trusted Publishing Activation
 

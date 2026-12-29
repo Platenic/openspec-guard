@@ -38,6 +38,11 @@ on:
         required: false
         default: ""
         type: string
+      skip-drafts:
+        description: "Skip draft pull requests. Only set this if the caller also triggers on `ready_for_review`."
+        required: false
+        default: false
+        type: boolean
     secrets:
       ANTHROPIC_API_KEY:
         required: false
@@ -53,7 +58,12 @@ permissions:
 jobs:
   semantic-audit:
     name: Optional LLM Semantic Drift Audit
+    if: ${{ !(inputs.skip-drafts && github.event.pull_request.draft) }}
     runs-on: ${{ inputs.runs-on }}
+    # A newer push supersedes the running audit of the same pull request.
+    concurrency:
+      group: semantic-audit-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANTHROPIC_MODEL: ${{ inputs.anthropic-model }}
@@ -98,17 +108,34 @@ jobs:
             python -m pip install --disable-pip-version-check "$GUARD_PACKAGE"
           fi
 
+      # Kept outside the workspace, so a pull request cannot commit its own "already passed" file.
+      - name: Restore passing audit fingerprints
+        if: steps.check-key.outputs.enabled == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/openspec-guard
+          key: semantic-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: semantic-audit-
+
       - name: Run semantic drift audit
         id: audit
         if: steps.check-key.outputs.enabled == 'true'
         continue-on-error: true
         run: |
           set -o pipefail
+          export OPENSPEC_AUDIT_CACHE="$HOME/.cache/openspec-guard/semantic-audit.json"
           openspec-semantic-audit \
             --base-ref "$BASE_SHA" \
             --head-ref "$HEAD_SHA" \
             --output-markdown .semantic-audit-report.md \
             2>&1 | tee .semantic-audit-output.log
+
+      - name: Save passing audit fingerprints
+        if: always() && steps.check-key.outputs.enabled == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/openspec-guard
+          key: semantic-audit-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Post or update PR comment
         if: |
