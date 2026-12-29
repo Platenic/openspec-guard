@@ -80,9 +80,17 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python-version }}
+
+      - name: Create a Python environment on a self-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Check API key availability
         id: check-key
