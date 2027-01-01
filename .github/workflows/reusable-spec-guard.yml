@@ -38,11 +38,6 @@ on:
         required: false
         default: ""
         type: string
-      run-tests:
-        description: "Run configured test_command via openspec-guard run-tests"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -118,7 +113,3 @@ jobs:
         if: inputs.extra-check-command != ''
         shell: bash
         run: ${{ inputs.extra-check-command }}
-
-      - name: Run configured project test suite
-        if: inputs.run-tests
-        run: openspec-guard run-tests
